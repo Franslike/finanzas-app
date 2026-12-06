@@ -188,7 +188,7 @@ function defaultState(){
       name:'', rateRef:'bcv', split:{nec:50, des:30, fut:20},
       cats:{
         deu:['💳 Tarjeta de crédito','🏦 Préstamo'],
-        nec:['🛒 Mercado','🌐 Internet','📱 Teléfono','🚌 Transporte','🛡️ Seguro','🧴 Cuidado personal','🏠 Renta','🐶 Mascota','💊 Salud','💡 Electricidad','💧 Agua','🔥 Gas'],
+        nec:['🛒 Mercado','🌐 Internet','📱 Teléfono','🚌 Transporte','🛡️ Seguro','🧴 Cuidado personal','🏠 Renta','🐶 Mascota','💊 Salud','💡 Electricidad','💧 Agua','🔥 Gas','🏧 Comisiones bancarias'],
         des:['👕 Ropa','🍔 Comida afuera','🤝 Donaciones','📺 Suscripciones','🎁 Regalos','☕ Café','🏋️ Gimnasio','🎉 Salidas','🛍️ Compras','📚 Desarrollo personal','✈️ Viajes'],
       },
       onboarded:false, setupDone:false, lastAcc:null,
@@ -204,18 +204,36 @@ function defaultState(){
   };
 }
 
+const FEE_CAT = '🏧 Comisiones bancarias';
 let S = load();
 let ui = { tab:'home', month: monthOf(todayISO()) };
 
 function load(){
-  try{ const raw = localStorage.getItem(STORE_KEY); if(raw) return Object.assign(defaultState(), JSON.parse(raw)); }catch(e){}
-  return defaultState();
+  let raw = null;
+  try{ raw = localStorage.getItem(STORE_KEY); }catch(e){}
+  if(!raw) return defaultState();
+  try{ return migrate(Object.assign(defaultState(), JSON.parse(raw))); }
+  catch(e){
+    // Nunca perder datos: si algo falla al leerlos, se guarda una copia antes de seguir
+    try{ localStorage.setItem(STORE_KEY+'.rescate-'+Date.now(), raw); }catch(_){}
+    setTimeout(()=>alert('No se pudieron leer tus datos. Se guardó una copia de seguridad. Exporta desde Ajustes y avísame.\n\n'+e), 500);
+    return defaultState();
+  }
 }
+// Completa datos guardados con versiones anteriores de la app
+function migrate(st){
+  if(!st.settings.cats.nec.includes(FEE_CAT)) st.settings.cats.nec.push(FEE_CAT);
+  st.settings.feeMode = st.settings.feeMode || {};
+  (st.accounts||[]).forEach(a=>{ if(a.feePct===undefined) a.feePct = defaultFeePct(a); });
+  return st;
+}
+function defaultFeePct(a){ return a.cur==='VES' && !/efectivo/i.test(a.name) ? 0.3 : 0; }
 function save(){ try{ localStorage.setItem(STORE_KEY, JSON.stringify(S)); }catch(e){ toast('No se pudo guardar'); } }
 
 /* ---------- Números ---------- */
 const nf = new Intl.NumberFormat('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2});
 const usd = n => '$ ' + nf.format(n||0);
+const pctFmt = n => new Intl.NumberFormat('es-VE',{maximumFractionDigits:2}).format(n||0);
 const bs  = n => 'Bs ' + nf.format(n||0);
 function parseNum(v){
   if(typeof v==='number') return v;
@@ -252,9 +270,11 @@ function summary(m){
   const inc = txs.filter(t=>t.type==='ingreso');
   const incomeUSD = inc.reduce((a,t)=>a+txUSD(t),0);
   const spentBy = {deu:0,nec:0,des:0,fut:0}; const byCat = {};
+  let feesUSD = 0, feesBS = 0;
   txs.forEach(t=>{
     if(t.type==='gasto'){ spentBy[t.bucket]+=txUSD(t); byCat[t.cat]=(byCat[t.cat]||0)+txUSD(t); }
     if(t.type==='ahorro'){ spentBy.fut += txUSD(t)*sign(t); }
+    if(t.fee>0){ const f = feeUSD(t); feesUSD += f; feesBS += f*(t.rate||0); spentBy.nec += f; byCat[FEE_CAT] = (byCat[FEE_CAT]||0) + f; }
   });
   const budget = ensureBudget(m);
   const debtPlan = S.settings.cats.deu.reduce((a,c)=>a+(budget[c]||0),0);
@@ -267,7 +287,7 @@ function summary(m){
   const vesBs = vesInc.reduce((a,t)=>a+t.amount,0);
   const vesUSDthen = vesInc.reduce((a,t)=>a+txUSD(t),0);
   const r = rateNow(); const vesUSDnow = r ? vesBs/r : 0;
-  return {txs, incomeUSD, spentBy, byCat, targets, spent, available: incomeUSD - spent, debtPlan, vesBs, vesUSDthen, vesUSDnow};
+  return {txs, incomeUSD, spentBy, byCat, feesUSD, feesBS, targets, spent, available: incomeUSD - spent, debtPlan, vesBs, vesUSDthen, vesUSDnow};
 }
 /* ---------- Histórico de tasas (BCV y paralelo por fecha) ---------- */
 const HIST_KEY = 'misfinanzas.hist.v1';
@@ -319,9 +339,10 @@ const money = (n,cur) => cur==='USD' ? usd(n) : bs(n);
 function accMoves(a){
   let m = 0;
   S.tx.forEach(t=>{
-    if(t.type==='ingreso' && t.acc===a.id) m += t.amount;
-    if(t.type==='gasto'   && t.acc===a.id) m -= t.amount;
-    if(t.type==='transfer'){ if(t.from===a.id) m -= t.amount; if(t.to===a.id) m += t.amountTo; }
+    const fee = t.fee || 0;
+    if(t.type==='ingreso' && t.acc===a.id) m += t.amount - fee;
+    if(t.type==='gasto'   && t.acc===a.id) m -= t.amount + fee;
+    if(t.type==='transfer'){ if(t.from===a.id) m -= t.amount + fee; if(t.to===a.id) m += t.amountTo; }
   });
   return m;
 }
@@ -335,6 +356,11 @@ function totals(){
   return {ves, dol, totUSD, totBS: ves + dol*r, saved, free: totUSD - saved};
 }
 
+// La comisión está en la moneda de la cuenta que la paga
+function feeUSD(t){
+  const cur = t.type==='transfer' ? t.cur : (accById(t.acc)?.cur || t.cur);
+  return cur==='USD' ? t.fee : (t.rate ? t.fee/t.rate : 0);
+}
 function goalSaved(id){ return S.tx.filter(t=>t.type==='ahorro' && t.goalId===id).reduce((a,t)=>a+txUSD(t)*sign(t),0); }
 
 /* ---------- Tasas ---------- */
@@ -425,6 +451,7 @@ function renderHome(){
       <div class="kpi"><div class="sub">Gastado</div><b class="num">${usd(s.spent - s.spentBy.fut)}</b></div>
       <div class="kpi"><div class="sub">Ahorrado</div><b class="num">${usd(s.spentBy.fut)}</b></div>
     </div>
+    ${s.feesUSD>0?`<div class="sub" style="margin-top:10px">🏧 Comisiones bancarias este mes: <b class="num">${usd(s.feesUSD)}</b> (≈ ${bs(s.feesBS)})</div>`:''}
   </div>`;
   if(s.vesBs>0 && r){
     const loss = s.vesUSDthen - s.vesUSDnow; const pct = s.vesUSDthen ? loss/s.vesUSDthen*100 : 0;
@@ -490,7 +517,7 @@ function txItem(t){
       <div class="ico">🔁</div>
       <div class="grow"><div class="ellipsis"><b>${esc(f?.name||'¿?')} → ${esc(d?.name||'¿?')}</b></div>
         <div class="sub ellipsis">${t.note?esc(t.note)+' · ':''}${t.cur!==t.curTo?'tasa '+nf.format(t.rate||0):'Transferencia'}</div></div>
-      <div style="text-align:right"><div class="num"><b>${money(t.amount,t.cur)}</b></div><div class="sub num">→ ${money(t.amountTo,t.curTo)}</div></div></div>`;
+      <div style="text-align:right"><div class="num"><b>${money(t.amount,t.cur)}</b></div><div class="sub num">→ ${money(t.amountTo,t.curTo)}</div>${t.fee>0?`<div class="sub num">🏧 ${money(t.fee,t.cur)}</div>`:''}</div></div>`;
   }
   const acc = t.acc && accById(t.acc);
   const g = t.goalId && S.goals.find(x=>x.id===t.goalId);
@@ -503,7 +530,7 @@ function txItem(t){
     <div class="ico">${esc(icon)}</div>
     <div class="grow"><div class="ellipsis"><b>${esc(name)}</b></div>
       <div class="sub ellipsis">${acc?esc(acc.name)+' · ':''}${t.type==='gasto'?BUCKETS[t.bucket].label+' · ':''}${t.note && t.type!=='ingreso'?esc(t.note)+' · ':''}tasa ${nf.format(t.rate||0)}</div></div>
-    <div style="text-align:right"><div class="num ${pos?'amt-pos':''}"><b>${pos?'+':'−'}${main}</b></div><div class="sub num">${alt}</div></div>
+    <div style="text-align:right"><div class="num ${pos?'amt-pos':''}"><b>${pos?'+':'−'}${main}</b></div><div class="sub num">${alt}</div>${t.fee>0?`<div class="sub num">🏧 ${money(t.fee,acc?.cur||t.cur)}</div>`:''}</div>
   </div>`;
 }
 
@@ -643,7 +670,7 @@ function openTx(type, id, goalId, dir){
   const existing = id && S.tx.find(t=>t.id===id);
   const defDate = ui.month===monthOf(todayISO()) ? todayISO() : ui.month+'-01';
   type = type || 'gasto';
-  draft = existing ? {...existing} : {id:null, type, amount:0, amountTo:0, cur:'USD', rate: rateNow(), bucket:'nec', cat:S.settings.cats.nec[0],
+  draft = existing ? {...existing, feeMode: existing.fee>0 ? 'fixed' : 'none', feeFixed: existing.fee||0} : {id:null, type, amount:0, amountTo:0, cur:'USD', rate: rateNow(), bucket:'nec', cat:S.settings.cats.nec[0],
     goalId: goalId || S.goals[0]?.id, dir: dir||1, date:defDate, note:'', acc: defaultAcc(type), rateSrc:S.settings.rateRef, rateInfo:'',
     from: S.accounts.find(a=>a.cur==='VES')?.id || S.accounts[0]?.id || null, to: S.accounts.find(a=>a.cur==='USD')?.id || S.accounts[1]?.id || null};
   if(!existing) draft.rate = 0;
@@ -682,6 +709,7 @@ function renderTxSheet(){
         <input class="amount-input num" id="amtTo" inputmode="decimal" placeholder="0,00" value="${d.amountTo?nf.format(d.amountTo):''}" oninput="draft.amountTo=parseNum(this.value);updEquiv()">
         <div class="equiv num" id="equiv">${implied?`Tasa del cambio: ${nf.format(implied)} Bs/$`:''}</div>
         <div class="row" style="gap:6px;margin-top:6px"><button class="pill" onclick="fillTo('bcv')">Calcular con BCV</button><button class="pill" onclick="fillTo('par')">Calcular con paralelo</button></div>` : ''}
+      ${feeBlock()}
       <label class="f">Fecha</label><input type="date" value="${d.date}" onchange="draft.date=this.value">`;
     }
   } else {
@@ -691,6 +719,7 @@ function renderTxSheet(){
     ${useAcc ? '' : `<div class="seg" style="margin-bottom:8px"><button class="${d.cur==='VES'?'on':''}" onclick="draftSet('cur','VES')">Bolívares (Bs)</button><button class="${d.cur==='USD'?'on':''}" onclick="draftSet('cur','USD')">Dólares ($)</button></div>`}
     <input class="amount-input num" id="amt" inputmode="decimal" placeholder="0,00" value="${d.amount?nf.format(d.amount):''}" oninput="draft.amount=parseNum(this.value);updEquiv()">
     <div class="equiv num" id="equiv"></div>
+    ${useAcc ? feeBlock() : ''}
     <div class="grid2">
       <div><label class="f">Fecha</label><input type="date" value="${d.date}" onchange="draft.date=this.value;autoRate()"></div>
       <div><label class="f">Tasa usada (Bs/$)</label><input inputmode="decimal" id="rt" value="${d.rate?nf.format(d.rate):''}" oninput="draft.rate=parseNum(this.value);draft.rateInfo='✏️ Tasa escrita a mano';showRateInfo();updEquiv()"></div>
@@ -720,8 +749,43 @@ function renderTxSheet(){
   updEquiv();
   if(!d.id && !d._focused){ d._focused = true; setTimeout(()=>document.getElementById('amt')?.focus(), 300); }
 }
+/* ---------- Comisiones ---------- */
+const feeAcc = d => accById(d.type==='transfer' ? d.from : d.acc);
+const feeKey = d => `${d.type}:${feeAcc(d)?.id}`;
+function defaultFeeMode(d){
+  const a = feeAcc(d); if(!a) return 'none';
+  return S.settings.feeMode?.[feeKey(d)] || (d.type==='transfer' && a.feePct>0 ? 'pct' : 'none');
+}
+function calcFee(d){
+  const a = feeAcc(d); if(!a) return 0;
+  if(d.feeMode==='pct') return Math.round(d.amount*(a.feePct||0))/100;
+  if(d.feeMode==='fixed') return d.feeFixed||0;
+  return 0;
+}
+function feeBlock(){
+  const d = draft, a = feeAcc(d); if(!a) return '';
+  if(!d.feeMode) d.feeMode = defaultFeeMode(d);
+  const pct = a.feePct||0, sym = a.cur==='USD'?'$':'Bs';
+  return `<label class="f">Comisión del banco</label>
+    <div class="seg"><button class="${d.feeMode==='none'?'on':''}" onclick="setFeeMode('none')">Sin comisión</button>
+      <button class="${d.feeMode==='pct'?'on':''}" onclick="setFeeMode('pct')">${pctFmt(pct)}%</button>
+      <button class="${d.feeMode==='fixed'?'on':''}" onclick="setFeeMode('fixed')">Otro monto</button></div>
+    ${d.feeMode==='fixed'?`<input style="margin-top:8px" inputmode="decimal" id="feeIn" placeholder="Comisión en ${sym}" value="${d.feeFixed?nf.format(d.feeFixed):''}" oninput="draft.feeFixed=parseNum(this.value);updFee()">`:''}
+    ${d.feeMode==='pct' && !pct?`<div class="sub" style="margin-top:6px">⚠️ ${esc(a.name)} no tiene % de comisión configurado. Edítalo en la cuenta.</div>`:''}
+    <div class="sub" id="feeInfo" style="margin-top:6px"></div>`;
+}
+function setFeeMode(m){ draft.feeMode = m; renderTxSheet(); }
+function updFee(){
+  const el = document.getElementById('feeInfo'); if(!el) return;
+  const d = draft, a = feeAcc(d), fee = calcFee(d); if(!a) return;
+  if(!fee){ el.textContent = ''; return; }
+  el.textContent = d.type==='ingreso'
+    ? `Comisión ${money(fee,a.cur)} · te llega neto ${money(d.amount-fee,a.cur)}`
+    : `Comisión ${money(fee,a.cur)} · sale en total ${money(d.amount+fee,a.cur)} de ${a.name}`;
+}
 function draftSet(k,v){
   draft[k]=v;
+  if(['acc','from','type'].includes(k)) draft.feeMode = null;
   if(k==='bucket') draft.cat = S.settings.cats[v][0];
   if(k==='type'){
     if(v==='gasto' && !draft.cat) draft.cat = S.settings.cats[draft.bucket][0];
@@ -759,6 +823,7 @@ async function autoRate(){
   showRateInfo(); updEquiv();
 }
 function updEquiv(){
+  updFee();
   const el = document.getElementById('equiv'); if(!el) return;
   if(draft.type==='transfer'){
     const d = draft; const ok = d.amount>0 && d.amountTo>0;
@@ -791,6 +856,12 @@ function saveTx(){
       clean.bucket='fut'; clean.goalId=d.goalId; clean.dir=d.dir||1;
     }
   }
+  if(d.type==='gasto'||d.type==='ingreso'||d.type==='transfer'){
+    const fee = calcFee(d);
+    if(fee>0) clean.fee = fee;
+    if(d.type==='ingreso' && fee >= d.amount){ toast('La comisión no puede ser mayor que el ingreso'); return; }
+    if(feeAcc(d) && d.feeMode && d.feeMode!=='fixed'){ S.settings.feeMode = S.settings.feeMode||{}; S.settings.feeMode[feeKey(d)] = d.feeMode; }
+  }
   const i = S.tx.findIndex(t=>t.id===clean.id);
   if(i>=0) S.tx[i]=clean; else S.tx.push(clean);
   if(d.type==='ingreso') S.settings.onboarded = true;
@@ -806,6 +877,7 @@ let acDraft = null;
 function openAccount(id, preset){
   const a = id && accById(id);
   acDraft = a ? {...a, balance: accBalance(a)} : {id:null, name:preset?.name||'', emoji:preset?.emoji||'🏦', cur:preset?.cur||'VES', balance:0};
+  if(acDraft.feePct===undefined) acDraft.feePct = defaultFeePct(acDraft);
   renderAccountSheet();
 }
 function renderAccountSheet(){
@@ -820,16 +892,20 @@ function renderAccountSheet(){
     <label class="f">Saldo actual (${a.cur==='USD'?'$':'Bs'})</label>
     <input class="amount-input num" id="a_b" inputmode="decimal" placeholder="0,00" value="${a.balance?nf.format(a.balance):''}">
     ${a.id?'<p class="sub" style="margin:6px 0 0">Si no cuadra con tu banco, escribe el saldo real y la app lo ajusta.</p>':''}
+    <label class="f">Comisión por pago móvil / transferencia (%)</label>
+    <input id="a_f" inputmode="decimal" value="${pctFmt(a.feePct||0)}" placeholder="0,3" oninput="acDraft.feePct=parseNum(this.value)">
+    <p class="sub" style="margin:6px 0 0">Se usa para calcular la comisión automáticamente. Revisa la tarifa de tu banco; pon 0 si no cobra.</p>
     <button class="btn block" style="margin-top:16px" onclick="saveAccount()">Guardar cuenta</button>
     ${a.id?`<button class="btn danger block" style="margin-top:8px" onclick="delAccount('${a.id}')">Eliminar cuenta</button>`:''}`);
 }
-function pickPreset(i){ const p = BANK_PRESETS[i]; Object.assign(acDraft, {name:p.name, emoji:p.emoji, cur:p.cur}); renderAccountSheet(); }
+function pickPreset(i){ const p = BANK_PRESETS[i]; Object.assign(acDraft, {name:p.name, emoji:p.emoji, cur:p.cur}); acDraft.feePct = defaultFeePct(acDraft); renderAccountSheet(); }
 function saveAccount(){
   const a = acDraft; a.name = document.getElementById('a_n').value.trim();
   if(!a.name){ toast('Ponle un nombre a la cuenta'); return; }
   const bal = parseNum(document.getElementById('a_b').value);
-  if(a.id){ const acc = accById(a.id); Object.assign(acc, {name:a.name, emoji:a.emoji||'🏦', cur:a.cur}); acc.initial = Math.round((bal - accMoves(acc))*100)/100; }
-  else S.accounts.push({id:uid(), name:a.name, emoji:a.emoji||'🏦', cur:a.cur, initial:bal});
+  const feePct = Math.max(0, parseNum(document.getElementById('a_f').value));
+  if(a.id){ const acc = accById(a.id); Object.assign(acc, {name:a.name, emoji:a.emoji||'🏦', cur:a.cur, feePct}); acc.initial = Math.round((bal - accMoves(acc))*100)/100; }
+  else S.accounts.push({id:uid(), name:a.name, emoji:a.emoji||'🏦', cur:a.cur, initial:bal, feePct});
   save(); toast('Cuenta guardada');
   if(ui.inSetup) openSetup(2); else { closeSheet(); render(); }
 }
@@ -847,10 +923,10 @@ function demoState(){
   st.settings.name = S.settings.name || 'Francisco';
   st.settings.setupDone = true; st.settings.onboarded = true;
   st.accounts = [
-    {id:'bdv',  name:'Banco de Venezuela', emoji:'🏦', cur:'VES', initial:15000},
-    {id:'prov', name:'Provincial',         emoji:'🏦', cur:'VES', initial:25000},
-    {id:'bami', name:'Bancamiga',          emoji:'🏦', cur:'VES', initial:5000},
-    {id:'bnb',  name:'Binance (USDT)',     emoji:'🪙', cur:'USD', initial:150},
+    {id:'bdv',  name:'Banco de Venezuela', emoji:'🏦', cur:'VES', initial:15000, feePct:0.3},
+    {id:'prov', name:'Provincial',         emoji:'🏦', cur:'VES', initial:25000, feePct:0.3},
+    {id:'bami', name:'Bancamiga',          emoji:'🏦', cur:'VES', initial:5000,  feePct:0.2},
+    {id:'bnb',  name:'Binance (USDT)',     emoji:'🪙', cur:'USD', initial:150,   feePct:0},
   ];
   st.goals = [{id:'g_emer', name:'Ahorro de emergencia', emoji:'🛟', target:500},{id:'g_vac', name:'Ahorro para vacaciones', emoji:'🏖️', target:300}];
   st.rates = {bcv:250.5, par:380.2, updated:new Date().toISOString(), history:[
@@ -865,9 +941,9 @@ function demoState(){
     return {id:uid(),type:'transfer',date,from,to,amount,amountTo,cur:cf,curTo:ct,rate: cf===ct?250.5:(cf==='VES'?amount/amountTo:amountTo/amount),note}; };
   st.tx = [
     I('2026-11-01','bdv',55000,220,'Quincena'),
-    T('2026-11-03','bdv','bnb',30000,90.9,'Compra de USDT'),
+    {...T('2026-11-03','bdv','bnb',30000,90.9,'Compra de USDT'), fee:90},
     G('2026-11-05','bdv',12000,222,'nec','🛒 Mercado'),
-    G('2026-11-08','prov',4500,224,'nec','🌐 Internet'),
+    {...G('2026-11-08','prov',4500,224,'nec','🌐 Internet','Pago móvil'), fee:13.5},
     G('2026-11-10','bnb',18,225,'des','🍔 Comida afuera','Pizza'),
     A('2026-11-12','g_emer',50,228),
     I('2026-11-15','bdv',55000,230,'Quincena'),
@@ -876,10 +952,10 @@ function demoState(){
     G('2026-11-25','bnb',12,235,'des','📺 Suscripciones','Netflix'),
     A('2026-11-28','g_vac',25,236),
     I('2026-12-01','bdv',60000,240,'Quincena'),
-    T('2026-12-02','bdv','bami',10000,10000,'Para gastos'),
-    T('2026-12-02','bdv','bnb',25000,68.49,'Compra de USDT'),
+    {...T('2026-12-02','bdv','bami',10000,10000,'Para gastos'), fee:30},
+    {...T('2026-12-02','bdv','bnb',25000,68.49,'Compra de USDT'), fee:75},
     G('2026-12-03','bami',8500,245,'nec','🛒 Mercado'),
-    G('2026-12-03','prov',1200,245,'nec','💡 Electricidad'),
+    {...G('2026-12-03','prov',1200,245,'nec','💡 Electricidad','Pago móvil'), fee:3.6},
     G('2026-12-04','bnb',4.5,250.5,'des','☕ Café'),
     I('2026-12-04','bnb',80,250.5,'Freelance'),
     A('2026-12-05','g_emer',40,250.5),

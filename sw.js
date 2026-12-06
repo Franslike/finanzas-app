@@ -1,6 +1,6 @@
 // Service worker: permite abrir la app sin internet.
 // Cuando cambies index.html, sube el número de versión para que el iPhone baje la nueva.
-const VERSION = 'misfinanzas-v4';
+const VERSION = 'misfinanzas-v5';
 const FILES = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
