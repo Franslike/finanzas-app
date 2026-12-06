@@ -269,6 +269,44 @@ function summary(m){
   const r = rateNow(); const vesUSDnow = r ? vesBs/r : 0;
   return {txs, incomeUSD, spentBy, byCat, targets, spent, available: incomeUSD - spent, debtPlan, vesBs, vesUSDthen, vesUSDnow};
 }
+/* ---------- Histórico de tasas (BCV y paralelo por fecha) ---------- */
+const HIST_KEY = 'misfinanzas.hist.v1';
+const HIST_API = k => `https://ve.dolarapi.com/v1/historicos/dolares/${k}`;   // k: oficial | paralelo
+const FRANK_API = d => `https://api.frankfurter.dev/v2/rates?base=USD&quotes=VES&providers=bcv&date=${d}`; // respaldo solo BCV
+let HIST = (()=>{ try{ return JSON.parse(localStorage.getItem(HIST_KEY)) || {}; }catch(e){ return {}; } })();
+async function loadHistory(force){
+  if(!force && HIST.fetched && Date.now()-HIST.fetched < 6*3600e3) return true;
+  try{
+    const [o,p] = await Promise.all(['oficial','paralelo'].map(k => fetch(HIST_API(k),{cache:'no-store'}).then(r=>{ if(!r.ok) throw 0; return r.json(); })));
+    const conv = arr => arr.filter(x=>x.fecha && x.promedio>0).map(x=>[String(x.fecha).slice(0,10), +x.promedio]).sort((a,b)=>a[0]<b[0]?-1:1);
+    HIST = {fetched:Date.now(), bcv:conv(o), par:conv(p)};
+    try{ localStorage.setItem(HIST_KEY, JSON.stringify(HIST)); }catch(e){}
+    return true;
+  }catch(e){ return !!(HIST.bcv && HIST.bcv.length); }
+}
+// Última tasa publicada en o antes de la fecha (fines de semana y feriados usan la vigente)
+function histRateSync(date, src){
+  if(date >= todayISO() && S.rates[src]) return {rate:S.rates[src], date:todayISO(), today:true};
+  let best = null;
+  const arr = HIST[src] || [];
+  let lo=0, hi=arr.length-1;
+  while(lo<=hi){ const m=(lo+hi)>>1; if(arr[m][0]<=date){ best={date:arr[m][0], rate:arr[m][1]}; lo=m+1; } else hi=m-1; }
+  S.rates.history.forEach(h=>{ if(h.date<=date && h[src] && (!best || h.date>best.date)) best={date:h.date, rate:h[src]}; });
+  if(best && (new Date(date)-new Date(best.date))/864e5 > 5) return null; // demasiado vieja: no sirve
+  return best;
+}
+async function rateFor(date, src){
+  let r = histRateSync(date, src);
+  const last = (HIST[src]||[]).slice(-1)[0];
+  const stale = !last || (last[0] < date && Date.now()-(HIST.fetched||0) > 30*60e3);
+  if(!r || stale){ await loadHistory(true); r = histRateSync(date, src) || r; }
+  if(!r && src==='bcv'){
+    try{ const d = await fetch(FRANK_API(date)).then(x=>x.json()); const v = Array.isArray(d) ? d[0] : d; if(v && v.rate) r = {rate:+v.rate, date:v.date||date}; }catch(e){}
+  }
+  return r;
+}
+const fmtDay = iso => `${+iso.slice(8,10)} ${['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'][+iso.slice(5,7)-1]}`;
+
 /* ---------- Cuentas ---------- */
 const BANK_PRESETS = [
   {name:'Banesco',emoji:'🏦',cur:'VES'},{name:'Banco de Venezuela',emoji:'🏦',cur:'VES'},{name:'Mercantil',emoji:'🏦',cur:'VES'},
@@ -606,9 +644,11 @@ function openTx(type, id, goalId, dir){
   const defDate = ui.month===monthOf(todayISO()) ? todayISO() : ui.month+'-01';
   type = type || 'gasto';
   draft = existing ? {...existing} : {id:null, type, amount:0, amountTo:0, cur:'USD', rate: rateNow(), bucket:'nec', cat:S.settings.cats.nec[0],
-    goalId: goalId || S.goals[0]?.id, dir: dir||1, date:defDate, note:'', acc: defaultAcc(type),
+    goalId: goalId || S.goals[0]?.id, dir: dir||1, date:defDate, note:'', acc: defaultAcc(type), rateSrc:S.settings.rateRef, rateInfo:'',
     from: S.accounts.find(a=>a.cur==='VES')?.id || S.accounts[0]?.id || null, to: S.accounts.find(a=>a.cur==='USD')?.id || S.accounts[1]?.id || null};
+  if(!existing) draft.rate = 0;
   syncCur(); renderTxSheet();
+  if(!existing) autoRate();
 }
 // La moneda del movimiento la define la cuenta elegida
 function syncCur(){
@@ -652,13 +692,11 @@ function renderTxSheet(){
     <input class="amount-input num" id="amt" inputmode="decimal" placeholder="0,00" value="${d.amount?nf.format(d.amount):''}" oninput="draft.amount=parseNum(this.value);updEquiv()">
     <div class="equiv num" id="equiv"></div>
     <div class="grid2">
-      <div><label class="f">Tasa usada (Bs/$)</label><input inputmode="decimal" id="rt" value="${d.rate?nf.format(d.rate):''}" oninput="draft.rate=parseNum(this.value);updEquiv()"></div>
-      <div><label class="f">Fecha</label><input type="date" value="${d.date}" onchange="draft.date=this.value"></div>
+      <div><label class="f">Fecha</label><input type="date" value="${d.date}" onchange="draft.date=this.value;autoRate()"></div>
+      <div><label class="f">Tasa usada (Bs/$)</label><input inputmode="decimal" id="rt" value="${d.rate?nf.format(d.rate):''}" oninput="draft.rate=parseNum(this.value);draft.rateInfo='✏️ Tasa escrita a mano';showRateInfo();updEquiv()"></div>
     </div>
-    <div class="row" style="gap:6px;margin-top:6px">
-      <button class="pill" onclick="useRate('bcv')">BCV ${S.rates.bcv?nf.format(S.rates.bcv):'—'}</button>
-      <button class="pill" onclick="useRate('par')">Paralelo ${S.rates.par?nf.format(S.rates.par):'—'}</button>
-    </div>
+    <div class="row" id="ratePills" style="gap:6px;margin-top:6px">${ratePills()}</div>
+    <div class="sub" id="rateInfo" style="margin-top:6px;min-height:16px">${esc(d.rateInfo||'')}</div>
     ${d.type==='gasto' ? `
       <label class="f">Grupo</label>
       <div class="seg">${['nec','des','deu'].map(k=>`<button class="${d.bucket===k?'on':''}" onclick="draftSet('bucket','${k}')">${BUCKETS[k].label}</button>`).join('')}</div>
@@ -680,7 +718,7 @@ function renderTxSheet(){
     ${d.id?`<button class="btn danger block" style="margin-top:8px" onclick="delTx()">Eliminar</button>`:''}
   `);
   updEquiv();
-  if(!d.id) setTimeout(()=>document.getElementById('amt')?.focus(), 300);
+  if(!d.id && !d._focused){ d._focused = true; setTimeout(()=>document.getElementById('amt')?.focus(), 300); }
 }
 function draftSet(k,v){
   draft[k]=v;
@@ -691,6 +729,7 @@ function draftSet(k,v){
   }
   if(k==='from' && draft.to===v) draft.to = S.accounts.find(a=>a.id!==v)?.id || null;
   syncCur(); renderTxSheet();
+  if(k==='type' && v!=='transfer' && !draft.rate) autoRate();
 }
 function fillTo(src){
   const r = S.rates[src]; if(!r){ toast('Esa tasa no está cargada'); return; }
@@ -698,7 +737,27 @@ function fillTo(src){
   draft.amountTo = Math.round((draft.cur==='VES' ? draft.amount/r : draft.amount*r)*100)/100;
   renderTxSheet();
 }
-function useRate(src){ const v = S.rates[src]; if(!v){ toast('Esa tasa no está cargada'); return; } draft.rate=v; document.getElementById('rt').value=nf.format(v); updEquiv(); }
+function useRate(src){ draft.rateSrc = src; const p = document.getElementById('ratePills'); if(p) p.innerHTML = ratePills(); autoRate(); }
+function ratePills(){
+  return ['bcv','par'].map(k=>{ const h = histRateSync(draft.date,k);
+    return `<button class="pill ${(draft.rateSrc||S.settings.rateRef)===k?'on':''}" onclick="useRate('${k}')">${k==='bcv'?'BCV':'Paralelo'} ${h?nf.format(h.rate):'—'}</button>`; }).join('');
+}
+function showRateInfo(){ const el = document.getElementById('rateInfo'); if(el) el.textContent = draft.rateInfo || ''; }
+async function autoRate(){
+  const d = draft; if(!d || d.type==='transfer') return;
+  const src = d.rateSrc || S.settings.rateRef, date = d.date, name = src==='bcv'?'BCV':'paralelo';
+  d.rateInfo = '⏳ Buscando la tasa del ' + fmtDay(date) + '…'; showRateInfo();
+  const r = await rateFor(date, src);
+  if(draft!==d || d.date!==date || (d.rateSrc||S.settings.rateRef)!==src) return; // el usuario cambió algo mientras tanto
+  if(r){
+    d.rate = r.rate;
+    d.rateInfo = r.today ? `Tasa ${name} de hoy` : r.date===date ? `✓ Tasa ${name} del ${fmtDay(date)}` : `✓ Tasa ${name} vigente ese día (publicada el ${fmtDay(r.date)})`;
+  } else d.rateInfo = `⚠️ No encontré la tasa ${name} del ${fmtDay(date)}. Escríbela a mano.`;
+  // Actualiza solo la parte de la tasa, sin redibujar el formulario (no cierra el teclado)
+  const rt = document.getElementById('rt'); if(rt) rt.value = d.rate ? nf.format(d.rate) : '';
+  const pills = document.getElementById('ratePills'); if(pills) pills.innerHTML = ratePills();
+  showRateInfo(); updEquiv();
+}
 function updEquiv(){
   const el = document.getElementById('equiv'); if(!el) return;
   if(draft.type==='transfer'){
@@ -906,6 +965,7 @@ render();
 if(!S.settings.setupDone && !S.accounts.length) setTimeout(()=>openSetup(1), 200);
 // Actualiza tasas al abrir si la última actualización tiene más de 3 horas
 if(!S.rates.updated || Date.now()-new Date(S.rates.updated) > 3*3600e3) fetchRates(true);
+loadHistory();
 if('serviceWorker' in navigator && location.protocol==='https:'){ navigator.serviceWorker.register('sw.js').catch(()=>{}); }
 </script>
 </body>

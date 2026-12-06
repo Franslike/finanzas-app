@@ -47,6 +47,9 @@ se actualiza sola. **Tus datos no se borran** al actualizar.
 ## Cómo funciona
 - **Cuentas:** la primera vez, un asistente te pide tus cuentas (Banesco, Mercantil, efectivo, Zelle, Binance…)
   con su saldo actual. Cada cuenta es en Bs o en $. En Inicio ves el **saldo general** en $ y en Bs.
+- **Tasa por fecha:** al elegir la fecha de un movimiento, la app busca sola la tasa BCV o paralela de ese día
+  (histórico de `ve.dolarapi.com`; respaldo BCV en `api.frankfurter.dev`). Fines de semana y feriados usan la última
+  tasa publicada. El histórico se guarda en el teléfono y se actualiza cada 6 horas.
 - **Cada gasto o ingreso sale o entra de una cuenta**, y la moneda la define la cuenta.
 - **Transferir:** para pasar dinero entre cuentas o comprar dólares (ej. Banesco → Binance). Escribes lo que
   sale y lo que llega, y la app calcula la tasa a la que cambiaste. No cuenta como gasto.
